@@ -5,12 +5,23 @@ import ApplicationServices
 @_silgen_name("_AXUIElementGetWindow") @discardableResult
 private func _AXUIElementGetWindow(_ element: AXUIElement, _ idOut: UnsafeMutablePointer<CGWindowID>) -> AXError
 
+// Splits on any dash variant and returns the last segment trimmed.
+// Covers Unicode dashes + plain ASCII hyphen-minus.
+private let dashCharacters = CharacterSet(charactersIn: "\u{2010}\u{2011}\u{2012}\u{2013}\u{2014}\u{2015}\u{2212}\u{FE58}\u{FE63}\u{FF0D}-")
+
+private func cleanWindowTitle(_ raw: String) -> String {
+    let parts = raw.components(separatedBy: dashCharacters)
+    guard parts.count > 1, let last = parts.last else { return raw }
+    let trimmed = last.trimmingCharacters(in: .whitespaces)
+    return trimmed.isEmpty ? raw : trimmed
+}
+
 // MARK: - Window entry
 
 struct WindowEntry {
     let pid: pid_t
     let appName: String
-    let windowTitle: String
+    let windowTitle: String   // already cleaned
     let icon: NSImage?
     let windowID: CGWindowID
     let axWindow: AXUIElement
@@ -22,11 +33,12 @@ struct WindowEntry {
 final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private var statusItem: NSStatusItem!
-    private var recentWindows: [WindowEntry] = []
+    private var recentWindows: [WindowEntry] = []   // time-ordered, newest first (used for F18+2)
+    private var menuSnapshot: [WindowEntry] = []    // alphabetically sorted snapshot built at menu-open time
     private var axObservers: [pid_t: AXObserver] = [:]
     fileprivate var eventTap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
-    fileprivate var f19Down = false
+    fileprivate var f18Down = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
@@ -49,7 +61,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // MARK: - Workspace observation
 
     private func observeWorkspace() {
-        // Attach AX observer to every already-running app
         for app in NSWorkspace.shared.runningApplications { attach(to: app) }
 
         let nc = NSWorkspace.shared.notificationCenter
@@ -68,7 +79,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
 
-        // Also record focused window whenever the active app changes
         nc.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [weak self] note in
             guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
             MainActor.assumeIsolated { self?.recordFocus(pid: app.processIdentifier) }
@@ -77,14 +87,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func attach(to app: NSRunningApplication) {
         let pid = app.processIdentifier
-        guard pid > 0, pid != ProcessInfo.processInfo.processIdentifier, axObservers[pid] == nil else { return }
+        // Only track regular apps that have windows; skip accessory/background processes
+        guard pid > 0,
+              pid != ProcessInfo.processInfo.processIdentifier,
+              app.activationPolicy == .regular,
+              axObservers[pid] == nil else { return }
 
         var observer: AXObserver?
         guard AXObserverCreate(pid, axCallback, &observer) == .success, let obs = observer else { return }
 
         let appEl = AXUIElementCreateApplication(pid)
         let selfPtr = Unmanaged.passUnretained(self).toOpaque()
-        // kAXFocusedWindowChangedNotification fires when the focused window changes within the app
         AXObserverAddNotification(obs, appEl, kAXFocusedWindowChangedNotification as CFString, selfPtr)
 
         CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(obs), .defaultMode)
@@ -95,7 +108,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     fileprivate func recordFocus(pid: pid_t) {
         guard pid > 0, pid != ProcessInfo.processInfo.processIdentifier else { return }
-        guard let app = NSWorkspace.shared.runningApplications.first(where: { $0.processIdentifier == pid }) else { return }
+        guard let app = NSWorkspace.shared.runningApplications.first(where: { $0.processIdentifier == pid }),
+              app.activationPolicy == .regular else { return }
 
         let appEl = AXUIElementCreateApplication(pid)
         var val: CFTypeRef?
@@ -104,12 +118,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let axWindow = val as! AXUIElement
 
         var titleRef: CFTypeRef?
-        let title: String
+        let rawTitle: String
         if AXUIElementCopyAttributeValue(axWindow, kAXTitleAttribute as CFString, &titleRef) == .success,
            let t = titleRef as? String, !t.isEmpty {
-            title = t
+            rawTitle = t
         } else {
-            title = app.localizedName ?? "Unknown"
+            rawTitle = app.localizedName ?? "Unknown"
         }
 
         var windowID: CGWindowID = 0
@@ -118,21 +132,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let entry = WindowEntry(
             pid: pid,
             appName: app.localizedName ?? "Unknown",
-            windowTitle: title,
+            windowTitle: cleanWindowTitle(rawTitle),
             icon: app.icon,
             windowID: windowID,
             axWindow: axWindow
         )
 
-        // Deduplicate by windowID (or by AXUIElement identity if windowID is unavailable)
         recentWindows.removeAll { e in
             windowID != 0 ? e.windowID == windowID : CFEqual(e.axWindow, axWindow)
         }
         recentWindows.insert(entry, at: 0)
-        if recentWindows.count > 9 { recentWindows.removeLast() }
+        if recentWindows.count > 20 { recentWindows.removeLast() }
     }
 
-    // MARK: - Hotkey (F19 = key code 80)
+    // MARK: - Hotkey (F18 = key code 79)
 
     private func installHotkey() {
         let opts = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
@@ -152,45 +165,69 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     fileprivate func onKeyDown(keyCode: CGKeyCode) -> Bool {
-        if keyCode == 80 {  // F19
-            f19Down = true
+        switch keyCode {
+        case 79:               // F18
+            f18Down = true
+            return true
+        case 18 where f18Down: // F18+1 — open menu
             statusItem.button?.performClick(nil)
             return true
+        case 19 where f18Down: // F18+2 — instant previous window
+            switchToPrevious()
+            return true
+        default:
+            return false
         }
-        // While F19 is held, eat all other keypresses so they don't race into the open menu
-        return f19Down
     }
 
     fileprivate func onKeyUp(keyCode: CGKeyCode) -> Bool {
-        if keyCode == 80 { f19Down = false; return true }
+        if keyCode == 79 { f18Down = false; return true }
         return false
     }
 
-    // MARK: - Activate window
+    // MARK: - Switch actions
+
+    fileprivate func switchToPrevious() {
+        guard recentWindows.count >= 2 else { return }
+        activate(entry: recentWindows[1])
+    }
+
+    private func activate(entry: WindowEntry) {
+        AXUIElementPerformAction(entry.axWindow, kAXRaiseAction as CFString)
+        NSRunningApplication(processIdentifier: entry.pid)?.activate()
+    }
 
     @objc func activateWindow(_ sender: NSMenuItem) {
         let idx = sender.tag
-        guard idx < recentWindows.count else { return }
-        let entry = recentWindows[idx]
-        AXUIElementPerformAction(entry.axWindow, kAXRaiseAction as CFString)
-        NSRunningApplication(processIdentifier: entry.pid)?.activate()
+        guard idx < menuSnapshot.count else { return }
+        activate(entry: menuSnapshot[idx])
+    }
+
+    @objc func activatePreviousFromMenu(_ sender: NSMenuItem) {
+        switchToPrevious()
     }
 }
 
 // MARK: - Menu delegate
 
+private let switchKeys = Array("arstneio")
+
 extension AppDelegate: NSMenuDelegate {
     func menuNeedsUpdate(_ menu: NSMenu) {
+        // Sort alphabetically by app name, then window title
+        menuSnapshot = recentWindows.sorted {
+            if $0.appName != $1.appName { return $0.appName < $1.appName }
+            return $0.windowTitle < $1.windowTitle
+        }
+
         menu.removeAllItems()
 
-        for (i, entry) in recentWindows.prefix(7).enumerated() {
-            // Show "App — Window Title" when they differ, otherwise just "App"
-            let label = entry.windowTitle == entry.appName
-                ? entry.appName
-                : "\(entry.appName) — \(entry.windowTitle)"
+        for (i, entry) in menuSnapshot.prefix(switchKeys.count).enumerated() {
+            let key = String(switchKeys[i])
+            let label = "\(entry.appName)  \(entry.windowTitle)"
 
-            let item = NSMenuItem(title: label, action: #selector(activateWindow(_:)), keyEquivalent: "\(i + 1)")
-            item.keyEquivalentModifierMask = []   // plain number, no modifier needed
+            let item = NSMenuItem(title: label, action: #selector(activateWindow(_:)), keyEquivalent: key)
+            item.keyEquivalentModifierMask = []
             item.tag = i
             if let icon = entry.icon {
                 let img = icon.copy() as! NSImage
@@ -203,12 +240,20 @@ extension AppDelegate: NSMenuDelegate {
         if recentWindows.isEmpty {
             menu.addItem(NSMenuItem(title: "Focus some windows to populate this list", action: nil, keyEquivalent: ""))
         }
+
+        menu.addItem(.separator())
+
+        // Space = same as F18+2
+        let prevItem = NSMenuItem(title: "Previous window", action: #selector(activatePreviousFromMenu(_:)), keyEquivalent: " ")
+        prevItem.keyEquivalentModifierMask = []
+        menu.addItem(prevItem)
+
         menu.addItem(.separator())
         menu.addItem(NSMenuItem(title: "Quit", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
     }
 }
 
-// MARK: - C callbacks (both run on the main runloop)
+// MARK: - C callbacks (run on main runloop)
 
 private let axCallback: AXObserverCallback = { _, element, _, refcon in
     guard let refcon else { return }
@@ -227,9 +272,7 @@ private let eventTapCB: CGEventTapCallBack = { _, type, event, refcon in
     }
     let keyCode = CGKeyCode(event.getIntegerValueField(.keyboardEventKeycode))
     let consumed = MainActor.assumeIsolated {
-        type == .keyDown
-            ? delegate.onKeyDown(keyCode: keyCode)
-            : delegate.onKeyUp(keyCode: keyCode)
+        type == .keyDown ? delegate.onKeyDown(keyCode: keyCode) : delegate.onKeyUp(keyCode: keyCode)
     }
     return consumed ? nil : Unmanaged.passUnretained(event)
 }
