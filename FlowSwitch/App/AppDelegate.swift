@@ -109,7 +109,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     fileprivate func recordFocus(pid: pid_t) {
         guard pid > 0, pid != ProcessInfo.processInfo.processIdentifier else { return }
         guard let app = NSWorkspace.shared.runningApplications.first(where: { $0.processIdentifier == pid }),
-              app.activationPolicy == .regular else { return }
+              app.activationPolicy == .regular,
+              app.bundleIdentifier != finderBundleID else { return }
 
         let appEl = AXUIElementCreateApplication(pid)
         var val: CFTypeRef?
@@ -188,8 +189,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // MARK: - Switch actions
 
     fileprivate func switchToPrevious() {
+        pruneClosedWindows()
         guard recentWindows.count >= 2 else { return }
         activate(entry: recentWindows[1])
+    }
+
+    // Drop entries whose window has since been closed. The AX element goes
+    // invalid once its window is gone, even while the owning app keeps running.
+    private func pruneClosedWindows() {
+        recentWindows.removeAll { entry in
+            var val: CFTypeRef?
+            return AXUIElementCopyAttributeValue(entry.axWindow, kAXRoleAttribute as CFString, &val) == .invalidUIElement
+        }
     }
 
     private func activate(entry: WindowEntry) {
@@ -206,14 +217,45 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc func activatePreviousFromMenu(_ sender: NSMenuItem) {
         switchToPrevious()
     }
+
+    // MARK: - Finder
+
+    @objc func activateFinder(_ sender: NSMenuItem) {
+        guard let finder = NSWorkspace.shared.runningApplications.first(where: { $0.bundleIdentifier == finderBundleID }) else {
+            NSWorkspace.shared.open(URL(fileURLWithPath: NSHomeDirectory()))
+            return
+        }
+        finder.activate()
+        // Finder is always running but may have no browse window — open one if needed.
+        if !finderHasVisibleWindow(pid: finder.processIdentifier) {
+            NSWorkspace.shared.open(URL(fileURLWithPath: NSHomeDirectory()))
+        }
+    }
+
+    private func finderHasVisibleWindow(pid: pid_t) -> Bool {
+        let el = AXUIElementCreateApplication(pid)
+        var val: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(el, kAXWindowsAttribute as CFString, &val) == .success,
+              let windows = val as? [AXUIElement] else { return false }
+        for w in windows {
+            var sub: CFTypeRef?
+            if AXUIElementCopyAttributeValue(w, kAXSubroleAttribute as CFString, &sub) == .success,
+               let s = sub as? String, s == (kAXStandardWindowSubrole as String) {
+                return true
+            }
+        }
+        return false
+    }
 }
 
 // MARK: - Menu delegate
 
 private let switchKeys = Array("arstneio")
+private let finderBundleID = "com.apple.finder"
 
 extension AppDelegate: NSMenuDelegate {
     func menuNeedsUpdate(_ menu: NSMenu) {
+        pruneClosedWindows()
         // Sort alphabetically by app name, then window title
         menuSnapshot = recentWindows.sorted {
             if $0.appName != $1.appName { return $0.appName < $1.appName }
@@ -224,7 +266,7 @@ extension AppDelegate: NSMenuDelegate {
 
         for (i, entry) in menuSnapshot.prefix(switchKeys.count).enumerated() {
             let key = String(switchKeys[i])
-            let label = "\(entry.appName)  \(entry.windowTitle)"
+            let label = "\(entry.appName) · \(entry.windowTitle)"
 
             let item = NSMenuItem(title: label, action: #selector(activateWindow(_:)), keyEquivalent: key)
             item.keyEquivalentModifierMask = []
@@ -237,9 +279,20 @@ extension AppDelegate: NSMenuDelegate {
             menu.addItem(item)
         }
 
-        if recentWindows.isEmpty {
+        if menuSnapshot.isEmpty {
             menu.addItem(NSMenuItem(title: "Focus some windows to populate this list", action: nil, keyEquivalent: ""))
         }
+
+        // Finder lives at the end of the app list, always available via Q.
+        let finderItem = NSMenuItem(title: "Finder", action: #selector(activateFinder(_:)), keyEquivalent: "q")
+        finderItem.keyEquivalentModifierMask = []
+        if let finder = NSWorkspace.shared.runningApplications.first(where: { $0.bundleIdentifier == finderBundleID }),
+           let icon = finder.icon {
+            let img = icon.copy() as! NSImage
+            img.size = NSSize(width: 16, height: 16)
+            finderItem.image = img
+        }
+        menu.addItem(finderItem)
 
         menu.addItem(.separator())
 
@@ -249,7 +302,7 @@ extension AppDelegate: NSMenuDelegate {
         menu.addItem(prevItem)
 
         menu.addItem(.separator())
-        menu.addItem(NSMenuItem(title: "Quit", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
+        menu.addItem(NSMenuItem(title: "Quit", action: #selector(NSApplication.terminate(_:)), keyEquivalent: ""))
     }
 }
 
