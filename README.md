@@ -1,71 +1,130 @@
+<img src="flowswitch-iOS-Default-128x128@1x.png" width="80" alt="FlowSwitch" />
+
 # FlowSwitch
 
-A personal macOS window switcher. Lives in the menu bar. Shows your most recently focused windows sorted by recency. No screenshots, no Dock icon.
+Keyboard-first window switcher for macOS. Lives in the menu bar. No Dock icon.
 
-## Requirements
+- **F18+1** — open the switcher menu, press a home-row key to jump to that window
+- **F18+2** — instantly flip to the previous window (no menu)
+- **Space** (while menu is open) — same as F18+2
 
-- macOS Tahoe 26.2+
-- Xcode 26+
+Windows are sorted alphabetically by app, then by title. Browser tab titles are trimmed at the last dash so you see the page name, not the browser name.
 
-## Setup
+<img src="Screenshot 2026-06-13 at 9.01.57 PM.png">
 
-1. Open the folder in Xcode:
-   ```
-   open FlowSwitch
-   ```
-   Or build from terminal:
-   ```
-   swift build -c release
-   ```
+---
 
-2. On first launch, grant **Accessibility** access when prompted:
-   System Settings → Privacy & Security → Accessibility → FlowSwitch ✓
+## Install
 
-   This is required for:
-   - Tracking which window you focused (AXObserver)
-   - Capturing global hotkeys (CGEventTap)
+**Requirements:** macOS Tahoe 26.2+, Xcode command-line tools (`xcode-select --install`)
 
-## Hotkeys
-
-| Shortcut | Action |
-|---|---|
-| F19 + 1 | Open switcher overlay |
-| F19 + 2 | Jump to previous window instantly |
-| ⌥Tab | Open switcher (if interceptAltTab = true in HotkeyEngine.swift) |
-
-Inside the overlay:
-| Key | Action |
-|---|---|
-| ← → | Navigate tiles |
-| ↵ | Switch to selected window |
-| Esc / click outside | Dismiss |
-
-## Architecture
-
+```sh
+git clone <this repo>
+cd WindowArc
+swift build -c release
+cp .build/release/FlowSwitch FlowSwitch.app/Contents/MacOS/FlowSwitch
+open FlowSwitch.app
 ```
-AppDelegate
-├── WindowTracker          — AXObserver on every app, maintains recency log
-├── HotkeyEngine           — CGEventTap, F19 chord detection, ⌥Tab interception
-└── OverlayController
-    ├── SwitcherPanel      — NSPanel (non-activating, floating, liquid glass blur)
-    └── SwitcherView       — SwiftUI, keyboard nav, window tiles
+
+On first launch grant **Accessibility** permission when prompted — System Settings → Privacy & Security → Accessibility. Relaunch after granting.
+
+**Auto-start on login:** drag `FlowSwitch.app` to `/Applications`, then add it under System Settings → General → Login Items.
+
+---
+
+## Keyboard layout
+
+The picker keys are **a r s t n e i o** — the Colemak home row. On Colemak your left hand rests on `a r s t` and your right on `n e i o`, so switching to any of the 8 most recent windows costs exactly one keypress with zero hand movement.
+
+If you use QWERTY or another layout, change the key sequence in `FlowSwitch/App/AppDelegate.swift`:
+
+```swift
+private let switchKeys = Array("arstneio")
+//                                 ↑ replace with your own home row or preference
 ```
+
+Then rebuild:
+
+```sh
+swift build -c release && cp .build/release/FlowSwitch FlowSwitch.app/Contents/MacOS/FlowSwitch
+```
+
+---
+
+## QMK / VIA setup
+
+FlowSwitch listens for **F18** as its trigger key. F18 is not printed on any physical key — you assign it yourself in firmware, which makes it a completely safe dead modifier with zero conflicts.
+
+### The idea
+
+Pick a key your palm already rests on. A natural choice is **right Command** — most layouts never use it and it sits right where your right thumb already is. Map it to a macro that sends `F18 → 1` (open) or `F18 → 2` (instant switch).
+
+### VIA (no-code, GUI)
+
+1. Open [usevia.app](https://usevia.app) and load your keyboard.
+2. Navigate to the key you want to repurpose (e.g. right Command).
+3. Assign it to **Macro**.
+4. In the macro editor create two macros:
+
+   | Macro | Keys      | Effect                  |
+   | ----- | --------- | ----------------------- |
+   | M0    | `F18` `1` | Open switcher           |
+   | M1    | `F18` `2` | Instant previous window |
+
+5. Assign M0 to your chosen key. Assign M1 to a second key if you want instant-switch on its own key, or skip it and use Space inside the open menu instead.
+
+> Use **tap** actions (not down/up pairs). A ~10 ms delay between F18 and the digit is fine — FlowSwitch tracks key-down state so the timing is not tight.
+
+### QMK (keymap.c)
+
+```c
+enum custom_keycodes {
+    SW_OPEN = SAFE_RANGE,  // open switcher
+    SW_PREV,               // instant previous window
+};
+
+bool process_record_user(uint16_t keycode, keyrecord_t *record) {
+    if (record->event.pressed) {
+        switch (keycode) {
+            case SW_OPEN:
+                SEND_STRING(SS_TAP(X_F18) SS_TAP(X_1));
+                return false;
+            case SW_PREV:
+                SEND_STRING(SS_TAP(X_F18) SS_TAP(X_2));
+                return false;
+        }
+    }
+    return true;
+}
+```
+
+Then in your layer:
+
+```c
+// Replace right Command entirely:
+[BASE] = LAYOUT( ..., SW_OPEN, ... )
+
+// Or tap = open switcher, hold = right Cmd:
+[BASE] = LAYOUT( ..., MT(MOD_RGUI, SW_OPEN), ... )
+```
+
+---
 
 ## Customization
 
-**Change hotkeys** — edit `KeyCode` enum in `HotkeyEngine.swift`
+**Change trigger key** — `F18` is keycode `79`. To use F19 instead, change `79` to `80` in `AppDelegate.swift` (three places: two `case 79` and one `if keyCode == 79`).
 
-**Disable ⌥Tab interception** — set `interceptAltTab = false` in `HotkeyEngine.swift`
-(Then remap ⌥Tab → something else in System Settings → Keyboard → Keyboard Shortcuts if needed)
+**Change the number of shown windows** — `switchKeys` array length controls the cap (currently 8).
 
-**Log size** — `if recencyLog.count > 20` in `WindowTracker.swift`
+**Window history size** — `if recentWindows.count > 20` in `recordFocus`.
 
-**Liquid glass material** — the `NSVisualEffectView` in `OverlayController.swift` uses `.hudWindow`
-for now. Once Tahoe SDK exposes `.liquidGlass` publicly, swap the material there.
+---
 
-## Known limitations
+## Uninstall
 
-- `_AXUIElementGetWindow` is a private-but-stable API used to get CGWindowIDs from AX elements.
-  It's been in macOS since 10.10 and is used by many third-party switchers. No App Store, no problem.
-- AX observers on some sandboxed apps (certain system utilities) silently fail — those windows
-  just won't appear in the log until you interact with them normally.
+```sh
+pkill FlowSwitch
+rm -rf FlowSwitch.app
+```
+
+Remove from Login Items in System Settings if you added it there.

@@ -14,6 +14,8 @@
     <key>com.apple.security.app-sandbox</key>
     <false/>
 
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
     <key>CFBundleName</key>
     <string>FlowSwitch</string>
     <key>CFBundleIdentifier</key>
