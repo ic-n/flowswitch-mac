@@ -21,6 +21,7 @@ private func cleanWindowTitle(_ raw: String) -> String {
 struct WindowEntry {
     let pid: pid_t
     let appName: String
+    let rawTitle: String      // original, uncleaned
     let windowTitle: String   // already cleaned
     let icon: NSImage?
     let windowID: CGWindowID
@@ -133,6 +134,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let entry = WindowEntry(
             pid: pid,
             appName: app.localizedName ?? "Unknown",
+            rawTitle: rawTitle,
             windowTitle: cleanWindowTitle(rawTitle),
             icon: app.icon,
             windowID: windowID,
@@ -165,7 +167,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         CGEvent.tapEnable(tap: tap, enable: true)
     }
 
-    fileprivate func onKeyDown(keyCode: CGKeyCode) -> Bool {
+    fileprivate func onKeyDown(keyCode: CGKeyCode, flags: CGEventFlags) -> Bool {
+        // Swallow Cmd+Tab so the macOS app switcher never fires
+        if keyCode == 48 && flags.contains(.maskCommand) {
+            NSSound.beep()
+            return true
+        }
         switch keyCode {
         case 79:               // F18
             f18Down = true
@@ -264,9 +271,23 @@ extension AppDelegate: NSMenuDelegate {
 
         menu.removeAllItems()
 
-        for (i, entry) in menuSnapshot.prefix(switchKeys.count).enumerated() {
+        let visibleEntries = Array(menuSnapshot.prefix(switchKeys.count))
+        let labelCounts: [String: Int] = visibleEntries.reduce(into: [:]) { counts, e in
+            let key = "\(e.appName) · \(e.windowTitle)"
+            counts[key, default: 0] += 1
+        }
+
+        for (i, entry) in visibleEntries.enumerated() {
             let key = String(switchKeys[i])
-            let label = "\(entry.appName) · \(entry.windowTitle)"
+            let baseLabel = "\(entry.appName) · \(entry.windowTitle)"
+            let label: String
+            if labelCounts[baseLabel, default: 0] > 1, entry.rawTitle != entry.windowTitle {
+                let extra = String(entry.rawTitle.prefix(35))
+                let suffix = extra.count < entry.rawTitle.count ? "\(extra)…" : extra
+                label = "\(baseLabel)  \(suffix)"
+            } else {
+                label = baseLabel
+            }
 
             let item = NSMenuItem(title: label, action: #selector(activateWindow(_:)), keyEquivalent: key)
             item.keyEquivalentModifierMask = []
@@ -324,8 +345,9 @@ private let eventTapCB: CGEventTapCallBack = { _, type, event, refcon in
         return Unmanaged.passUnretained(event)
     }
     let keyCode = CGKeyCode(event.getIntegerValueField(.keyboardEventKeycode))
+    let flags = event.flags
     let consumed = MainActor.assumeIsolated {
-        type == .keyDown ? delegate.onKeyDown(keyCode: keyCode) : delegate.onKeyUp(keyCode: keyCode)
+        type == .keyDown ? delegate.onKeyDown(keyCode: keyCode, flags: flags) : delegate.onKeyUp(keyCode: keyCode)
     }
     return consumed ? nil : Unmanaged.passUnretained(event)
 }
